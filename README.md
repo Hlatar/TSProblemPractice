@@ -29,6 +29,7 @@ The solution consists of 4 projects:
    * Acts as the Master coordinator: manages worker endpoints, checks node availability, and splits each generation's population into slices across active nodes.
    * Runs coordination asynchronously on a background thread to keep the UI responsive.
    * Visualizes city coordinates, the best discovered tour, and real-time convergence charts.
+   * Includes a persistence layer (`Data/AppDbContext.cs`, `Data/CheckpointService.cs`) powered by Entity Framework Core and SQLite for saving, listing, deleting, and resuming optimization checkpoints.
 
 4. **commivoy_service.Tests** — Unit & Integration Testing Project (xUnit).
    * `AlgorithmTests` & `AdvancedAlgorithmTests`: Unit tests verifying path length math, permutation integrity, `FastRandom` uniform distribution, `2-Opt` intersection uncrossing, `CancellationToken` responsiveness, and single-thread vs. multi-thread bit-exact equivalence.
@@ -52,6 +53,16 @@ Instead of evolving isolated populations, the Master client coordinates the popu
 ### 3. High-Performance Execution (`Release` Mode)
 * **Flat Memory Layout**: 2D matrices are flattened into contiguous `double[]` arrays to maximize CPU cache locality during `2-Opt` and fitness evaluations.
 * **Minimal Logging Overhead**: Running in `Release` configuration suppresses verbose per-request console I/O, ensuring CPU cycles are spent on computation rather than console rendering.
+
+### 4. Database Persistence & Resumable Checkpoints (EF Core + SQLite, 3NF)
+* **Relational Storage (ORM)**: Optimization state is stored in a local SQLite database (`tsp_checkpoints.db`, auto-created on startup) via **Entity Framework Core** (`Microsoft.EntityFrameworkCore.Sqlite`).
+* **Third Normal Form (3NF) Schema**: State is normalized across 5 relational tables with foreign keys and cascade deletes:
+  * `SavedTasks` — unique task name, timestamp, GA parameters (`MaxGenerations`, `CurrentGeneration`, `MutationProb`, `MasterSeed`).
+  * `Cities` — city coordinates `(X, Y)` per task (distance matrices are recomputed from coordinates to avoid transitive dependencies).
+  * `Individuals` — population members and their `Fitness` at the saved generation.
+  * `RouteGenes` — ordered city indices (`StepOrder`, `CityIndex`) forming each individual's route.
+  * `GenerationHistories` — per-generation `BestLength` and `AvgLength` for restoring the convergence chart.
+* **Worker-Independent Continuation**: Checkpoints store only mathematical state and parameters, not worker IP addresses. A saved task can be loaded and resumed from the exact saved generation on any currently active set of worker nodes while preserving deterministic evolution.
 
 ---
 
@@ -134,6 +145,7 @@ When a worker starts and processes tasks, you will observe the following in the 
 2. Add your worker URLs (e.g., `http://localhost:5001`, `http://localhost:5002`) to the services list.
 3. **Important — Re-initializing Servers After Restart**: Every time you restart the worker console windows (or before starting a new session after stopping servers), **you must re-initialize / re-check the servers in the client application** (via the ping/initialization button). Restarting a worker wipes its in-memory `TaskId` matrix cache and resets HTTP connection states, so the client must re-verify node availability before dispatching slices.
 4. Set the number of cities ($N$), population size, generations, `MasterSeed`, and thread count, then click **Start**.
+5. **Saving, Loading & Resuming (Database)**: Stop a run at any generation, enter a name in the **Task Name** field, and click **Save to DB** (the SQLite database `tsp_checkpoints.db` is created automatically next to the executable). Select any previously saved task from the **Saved Tasks** dropdown and click **Load** to restore its parameters, map, best route, and chart, then click **Continue** to resume evolution from the exact saved generation (increase *Generations* if the saved run already reached its target).
 
 > **Performance Note:** For small problem sizes ($N < 20$ cities), HTTP serialization and network round-trip latency outweigh the actual genetic computation time. To observe real distributed speedup, test with $N \ge 100$ cities and population sizes $\ge 200$.
 
@@ -189,6 +201,7 @@ dotnet test
    * Выступает в роли координатора (Master): опрашивает серверы, делит популяцию каждого поколения на срезы и рассылает их активным узлам.
    * Выполняет сетевую координацию в фоновом потоке, чтобы интерфейс не зависал во время расчётов.
    * Отображает карту городов, найденный оптимальный маршрут и график сходимости в реальном времени.
+   * Включает слой хранения данных (`Data/AppDbContext.cs`, `Data/CheckpointService.cs`) на базе Entity Framework Core и SQLite для сохранения, просмотра, удаления и возобновления задач оптимизации.
 
 4. **commivoy_service.Tests** — проект модульных и интеграционных тестов (xUnit).
    * `AlgorithmTests` и `AdvancedAlgorithmTests`: модульные тесты математики (расчёт длины пути, валидность перестановок, равномерность `FastRandom`, распутывание пересечений в `2-Opt`, работа `CancellationToken` и побитовое совпадение 1 и 12 потоков).
@@ -212,6 +225,16 @@ dotnet test
 ### 3. Оптимизация производительности (режим `Release`)
 * **Плоские массивы**: двумерные матрицы разворачиваются в непрерывный массив `double[]` для максимальной скорости работы кэша процессора в циклах `2-Opt`.
 * **Отключение лишнего логирования**: запуск в конфигурации `Release` отключает подробный вывод каждого HTTP-запроса в консоль, благодаря чему процессор не тратит время на медленный ввод-вывод в окно терминала.
+
+### 4. Сохранение состояния в БД и продолжение расчёта (EF Core + SQLite, 3НФ)
+* **Реляционная БД и ORM**: состояние оптимизации сохраняется в локальную реляционную базу данных SQLite (`tsp_checkpoints.db`, создаётся автоматически при запуске) через **Entity Framework Core** (`Microsoft.EntityFrameworkCore.Sqlite`).
+* **Третья нормальная форма (3НФ)**: данные нормализованы и распределены по 5 связанным таблицам с внешними ключами и каскадным удалением:
+  * `SavedTasks` — уникальное имя задачи, дата создания и параметры ГА (`MaxGenerations`, `CurrentGeneration`, `MutationProb`, `MasterSeed`).
+  * `Cities` — координаты городов `(X, Y)` (матрица расстояний вычисляется из координат и не дублируется в БД).
+  * `Individuals` — особи текущей популяции и их значения `Fitness`.
+  * `RouteGenes` — порядок обхода городов (`StepOrder`, `CityIndex`) для каждой особи.
+  * `GenerationHistories` — история поколений (`BestLength`, `AvgLength`) для восстановления графика сходимости.
+* **Независимость от списка узлов**: в БД хранится только математическое состояние задачи без привязки к IP-адресам серверов. Загруженную задачу можно продолжить с того же поколения на любом текущем наборе доступных воркеров с сохранением детерминизма.
 
 ---
 
@@ -293,7 +316,8 @@ dotnet test
 1. Запустите клиентское приложение `commivoy_app` (также рекомендуется в режиме `Release`).
 2. Добавьте адреса запущенных серверов (например, `http://localhost:5001`, `http://localhost:5002`) в список узлов.
 3. **Важно — повторная инициализация серверов после перезапуска**: каждый раз после перезапуска окон серверов (или перед новым запуском после их остановки) **необходимо заново инициализировать / опросить серверы в клиентском приложении** (нажать кнопку проверки/инициализации узлов). При перезапуске процесса `commivoy_service` его оперативная память (кэш матриц `TaskId`) и сетевые сессии сбрасываются, поэтому клиент должен заново установить связь и подтвердить готовность узлов перед стартом расчёта.
-4. Задайте количество городов ($N$), размер популяции, число поколений, `MasterSeed` и количество потоков, затем нажмите **Запустить**.
+4. Задайте количество городов ($N$), размер популяции, число поколений, `MasterSeed` и количество потоков, затем нажмите **Запустить (с нуля)**.
+5. **Сохранение, загрузка и продолжение (БД)**: остановите расчёт на любом поколении, введите название в поле **Имя задачи** и нажмите **Сохранить в БД** (файл `tsp_checkpoints.db` создастся автоматически рядом с приложением). Выберите сохранённую задачу в выпадающем списке **Сохранённые задачи**, нажмите **Загрузить** (восстановятся параметры, карта, маршрут и график), а затем **Продолжить**, чтобы возобновить эволюцию с сохранённого поколения (при необходимости увеличьте поле «Число поколений»).
 
 > **Примечание по производительности:** На малом числе городов ($N < 20$) накладные расходы на сериализацию JSON и HTTP-запросы превышают время самих вычислений. Чтобы увидеть реальный выигрыш от распределённых вычислений, запускайте задачи с $N \ge 100$ городов и размером популяции $\ge 200$.
 

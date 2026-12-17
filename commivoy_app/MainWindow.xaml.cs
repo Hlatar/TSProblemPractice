@@ -1,4 +1,5 @@
 ﻿using commivoy;
+using commivoy_app.Data;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -26,6 +27,13 @@ namespace commivoy_app
         private int _maxGenerations = 1;
         private readonly string _logFilePath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "cluster_run.log");
 
+        // Состояние текущей задачи для сохранения и продолжения (Задание 3)
+        private readonly CheckpointService _checkpoints = new CheckpointService();
+        private int[][] _currentPop;
+        private double[] _currentFit;
+        private int _currentGen = 0;
+        private int _currentMasterSeed = 42;
+
         public MainWindow()
         {
             InitializeComponent();
@@ -39,6 +47,32 @@ namespace commivoy_app
 
             CanvasMap.SizeChanged += (s, e) => RedrawAll();
             CanvasChart.SizeChanged += (s, e) => DrawChart();
+            Loaded += MainWindow_Loaded;
+        }
+
+        private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                _checkpoints.EnsureDatabaseCreated();
+                await RefreshSavedTasksListAsync();
+            }
+            catch (Exception ex)
+            {
+                WriteLog($"[DB INIT ERROR] {ex.Message}");
+                MessageBox.Show($"Ошибка инициализации БД: {ex.Message}", "База данных", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private async Task RefreshSavedTasksListAsync(string selectName = null)
+        {
+            var names = await _checkpoints.GetSavedTaskNamesAsync();
+            CbSavedTasks.ItemsSource = names;
+
+            if (!string.IsNullOrEmpty(selectName) && names.Contains(selectName))
+                CbSavedTasks.SelectedItem = selectName;
+            else if (names.Count > 0)
+                CbSavedTasks.SelectedIndex = 0;
         }
 
         private void WriteLog(string message)
@@ -87,8 +121,43 @@ namespace commivoy_app
 
         private async void BtnStart_Click(object sender, RoutedEventArgs e)
         {
+            await RunEvolutionAsync(resumeFromCurrent: false);
+        }
+
+        private async void BtnContinue_Click(object sender, RoutedEventArgs e)
+        {
+            if (_coords == null || _currentPop == null || _currentFit == null)
+            {
+                MessageBox.Show("Нет остановленной или загруженной задачи для продолжения.");
+                return;
+            }
+
+            await RunEvolutionAsync(resumeFromCurrent: true);
+        }
+
+        private async Task RunEvolutionAsync(bool resumeFromCurrent)
+        {
             if (!TryReadParams(out int n, out int popSize, out int gens, out int threads, out double pm, out int? seed))
                 return;
+
+            if (resumeFromCurrent)
+            {
+                n = _coords.GetLength(0);
+                popSize = _currentPop.Length;
+                TbCities.Text = n.ToString();
+                TbPop.Text = popSize.ToString();
+                TbSeed.Text = _currentMasterSeed.ToString();
+
+                if (_currentGen >= gens)
+                {
+                    MessageBox.Show(
+                        $"Задача уже находится на поколении {_currentGen} из {gens}.\nУвеличьте поле «Число поколений», чтобы продолжить расчёт.",
+                        "Продолжение невозможно",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Information);
+                    return;
+                }
+            }
 
             var configuredIps = GetActiveIpList();
             if (configuredIps.Count == 0)
@@ -101,11 +170,11 @@ namespace commivoy_app
             var token = _cts.Token;
             using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
 
-            BtnStart.IsEnabled = false;
-            BtnStop.IsEnabled = true;
-            BtnBench.IsEnabled = false;
+            SetUiBusy(true);
 
-            WriteLog("=== ЗАПУСК НОВОЙ РАСПРЕДЕЛЁННОЙ ЗАДАЧИ ===");
+            WriteLog(resumeFromCurrent
+                ? $"=== ПРОДОЛЖЕНИЕ ЗАДАЧИ С ПОКОЛЕНИЯ {_currentGen} ==="
+                : "=== ЗАПУСК НОВОЙ РАСПРЕДЕЛЁННОЙ ЗАДАЧИ ===");
             TbStatus.Text = "Проверка подключения к сервисам (Ping)...";
 
             // 1. Живая проверка коннекта ко всем IP
@@ -137,21 +206,50 @@ namespace commivoy_app
             {
                 TbStatus.Text = "Ошибка: ни один сервис не ответил на Ping.";
                 WriteLog("[ABORT] Нет доступных серверов для запуска.");
-                BtnStart.IsEnabled = true;
-                BtnStop.IsEnabled = false;
-                BtnBench.IsEnabled = true;
+                SetUiBusy(false);
                 return;
             }
 
-            // 2. Единый Master Seed для всей задачи
-            int masterSeed = seed ?? Environment.TickCount;
+            // 2. Подготовка координат, матрицы и популяции (с нуля или с сохранённой точки)
             string taskId = Guid.NewGuid().ToString("N");
-            WriteLog($"Параметры: TaskId={taskId}, Cities={n}, Pop={popSize}, Gens={gens}, MasterSeed={masterSeed}, Nodes={aliveIps.Count}");
-
             var gen = new MatrixGenerator();
-            _coords = gen.GenerateCoords(n, masterSeed);
-            double[,] d = gen.GenerateMatrix(_coords, n);
+            int masterSeed;
+            int[][] pop;
+            double[] fit;
+            int startGen;
 
+            if (resumeFromCurrent)
+            {
+                masterSeed = _currentMasterSeed;
+                pop = _currentPop;
+                fit = _currentFit;
+                startGen = _currentGen;
+                _history.RemoveAll(h => h.Generation >= startGen);
+            }
+            else
+            {
+                masterSeed = seed ?? Environment.TickCount;
+                _currentMasterSeed = masterSeed;
+                _coords = gen.GenerateCoords(n, masterSeed);
+
+                double[,] dInit = gen.GenerateMatrix(_coords, n);
+                pop = GeneticSolver.CreateInitialPopulation(n, popSize, masterSeed);
+                fit = new double[popSize];
+                for (int i = 0; i < popSize; i++)
+                    fit[i] = GeneticSolver.PathLength(pop[i], dInit);
+
+                _currentPop = pop;
+                _currentFit = fit;
+                _currentGen = 0;
+                startGen = 0;
+
+                _history.Clear();
+                _lastOrder = null;
+                CanvasChart.Children.Clear();
+                DrawCities();
+            }
+
+            double[,] d = gen.GenerateMatrix(_coords, n);
             double[][] matrixToSend = new double[n][];
             for (int i = 0; i < n; i++)
             {
@@ -159,32 +257,31 @@ namespace commivoy_app
                 for (int j = 0; j < n; j++) matrixToSend[i][j] = d[i, j];
             }
 
-            // Инициализация единой стартовой популяции
-            int[][] pop = GeneticSolver.CreateInitialPopulation(n, popSize, masterSeed);
-            double[] fit = new double[popSize];
-            for (int i = 0; i < popSize; i++)
-                fit[i] = GeneticSolver.PathLength(pop[i], d);
+            WriteLog($"Параметры: TaskId={taskId}, Cities={n}, Pop={popSize}, StartGen={startGen}, Gens={gens}, MasterSeed={masterSeed}, Nodes={aliveIps.Count}");
 
             _maxGenerations = gens;
-            _history.Clear();
-            _lastOrder = null;
-            CanvasChart.Children.Clear();
-            DrawCities();
 
-            int[] bestOrder = null;
-            double bestLen = double.MaxValue;
+            // Инициализируем текущий лучший маршрут
+            int initBestIdx = 0;
+            for (int i = 1; i < popSize; i++)
+                if (fit[i] < fit[initBestIdx]) initBestIdx = i;
+
+            int[] bestOrder = (int[])pop[initBestIdx].Clone();
+            double bestLen = fit[initBestIdx];
+            _lastOrder = bestOrder;
+
             const int eliteCount = 2;
 
             var initializedNodes = new HashSet<string>();
             var swTotal = Stopwatch.StartNew();
             var uiRedrawWatch = Stopwatch.StartNew();
 
-            TbStatus.Text = $"Подключено узлов: {aliveIps.Count}/{configuredIps.Count}. Старт вычислений...";
+            TbStatus.Text = $"Подключено узлов: {aliveIps.Count}/{configuredIps.Count}. Старт с поколения {startGen}...";
 
             try
             {
-                // 3. Пошаговая эволюция: каждое поколение делится на куски между живыми IP
-                for (int g = 0; g < gens; g++)
+                // 3. Пошаговая эволюция с поколения startGen до gens
+                for (int g = startGen; g < gens; g++)
                 {
                     if (token.IsCancellationRequested) break;
 
@@ -268,6 +365,8 @@ namespace commivoy_app
 
                     var sliceResponses = await Task.WhenAll(sliceTasks);
 
+                    if (token.IsCancellationRequested) break;
+
                     // Собираем результаты срезов и обрабатываем возможную поломку узла (Failover)
                     foreach (var item in sliceResponses)
                     {
@@ -281,7 +380,6 @@ namespace commivoy_app
                         }
                         else if (!token.IsCancellationRequested)
                         {
-                            // Узел упал во время работы! Логируем и пересчитываем его кусок на выжившем узле
                             WriteLog($"[NODE FAILURE] Узел {item.ip} отказал на поколении {g} (срез [{item.start}..{item.end})): {item.err?.Message}");
                             aliveIps.Remove(item.ip);
                             initializedNodes.Remove(item.ip);
@@ -328,18 +426,23 @@ namespace commivoy_app
 
                     pop = nextPop;
                     fit = nextFit;
+
+                    // Фиксируем целостное состояние после завершённого поколения
+                    _currentPop = pop;
+                    _currentFit = fit;
+                    _currentGen = g + 1;
                 }
 
                 swTotal.Stop();
 
                 if (token.IsCancellationRequested)
                 {
-                    TbStatus.Text = $"Остановлено на поколении {_history.Count}/{gens} за {swTotal.ElapsedMilliseconds} мс. Лучшая: {bestLen:F2}";
-                    WriteLog($"[STOPPED] Выполнение прервано пользователем. Достигнутая длина: {bestLen:F2}");
+                    TbStatus.Text = $"Остановлено на поколении {_currentGen}/{gens} за {swTotal.ElapsedMilliseconds} мс. Лучшая: {bestLen:F2}";
+                    WriteLog($"[STOPPED] Выполнение прервано пользователем на поколении {_currentGen}. Достигнутая длина: {bestLen:F2}");
                 }
                 else
                 {
-                    TbStatus.Text = $"Готово за {swTotal.ElapsedMilliseconds} мс (Узлов: {aliveIps.Count}, Seed: {masterSeed})";
+                    TbStatus.Text = $"Готово за {swTotal.ElapsedMilliseconds} мс (Поколений: {_currentGen}/{gens}, Узлов: {aliveIps.Count}, Seed: {masterSeed})";
                     WriteLog($"[COMPLETED] Задача завершена за {swTotal.ElapsedMilliseconds} мс. Итоговая длина: {bestLen:F2}");
                 }
 
@@ -353,20 +456,177 @@ namespace commivoy_app
             }
             catch (OperationCanceledException)
             {
-                TbStatus.Text = $"Остановлено пользователем. Сохранено поколений: {_history.Count}";
+                TbStatus.Text = $"Остановлено пользователем на поколении {_currentGen}/{gens}";
             }
             catch (Exception ex)
             {
                 WriteLog($"[CRITICAL ERROR] {ex.Message}");
-                TbStatus.Text = $"Сбой кластера (сохранено {_history.Count} пок.): {ex.Message}";
+                TbStatus.Text = $"Сбой кластера (поколение {_currentGen}): {ex.Message}";
                 MessageBox.Show($"Произошёл сбой: {ex.Message}\n\nДостигнутый к моменту сбоя маршрут сохранён на экране.\nПодробности в файле: {_logFilePath}",
                     "Отчёт об ошибке", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             finally
             {
-                BtnStart.IsEnabled = true;
-                BtnStop.IsEnabled = false;
-                BtnBench.IsEnabled = true;
+                SetUiBusy(false);
+            }
+        }
+
+        private void SetUiBusy(bool busy)
+        {
+            bool hasState = _coords != null && _currentPop != null && _currentFit != null;
+
+            BtnStart.IsEnabled = !busy;
+            BtnContinue.IsEnabled = !busy && hasState;
+            BtnStop.IsEnabled = busy;
+            BtnBench.IsEnabled = !busy;
+            BtnSaveDb.IsEnabled = !busy && hasState;
+            BtnLoadDb.IsEnabled = !busy;
+            BtnDeleteDb.IsEnabled = !busy;
+        }
+
+        // ============================================================
+        //  База данных: сохранение, загрузка и удаление (Задание 3)
+        // ============================================================
+        private async void BtnSaveDb_Click(object sender, RoutedEventArgs e)
+        {
+            if (_coords == null || _currentPop == null || _currentFit == null)
+            {
+                MessageBox.Show("Нет активного состояния для сохранения. Сначала запустите расчёт.");
+                return;
+            }
+
+            if (!TryReadParams(out _, out _, out int gens, out _, out double pm, out _))
+                return;
+
+            string taskName = TbTaskName.Text.Trim();
+            if (string.IsNullOrWhiteSpace(taskName))
+            {
+                MessageBox.Show("Введите имя задачи в поле «Имя задачи».", "Сохранение", MessageBoxButton.OK, MessageBoxImage.Information);
+                TbTaskName.Focus();
+                return;
+            }
+
+            try
+            {
+                SetUiBusy(true);
+                TbStatus.Text = $"Сохранение задачи «{taskName}» в БД...";
+
+                await _checkpoints.SaveCheckpointAsync(
+                    name: taskName,
+                    coords: _coords,
+                    population: _currentPop,
+                    fitness: _currentFit,
+                    history: _history,
+                    currentGeneration: _currentGen,
+                    maxGenerations: gens,
+                    mutationProb: pm,
+                    masterSeed: _currentMasterSeed);
+
+                await RefreshSavedTasksListAsync(selectName: taskName);
+                WriteLog($"[DB SAVE] Задача '{taskName}' сохранена (Поколение {_currentGen}/{gens}).");
+                TbStatus.Text = $"Сохранено в БД: «{taskName}» (поколение {_currentGen}/{gens})";
+            }
+            catch (Exception ex)
+            {
+                WriteLog($"[DB SAVE ERROR] {ex.Message}");
+                MessageBox.Show($"Ошибка сохранения в БД: {ex.Message}", "Ошибка БД", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            finally
+            {
+                SetUiBusy(false);
+            }
+        }
+
+        private async void BtnLoadDb_Click(object sender, RoutedEventArgs e)
+        {
+            if (CbSavedTasks.SelectedItem is not string taskName)
+            {
+                MessageBox.Show("Выберите сохранённую задачу из списка.", "Загрузка", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            try
+            {
+                SetUiBusy(true);
+                TbStatus.Text = $"Загрузка задачи «{taskName}» из БД...";
+
+                var loaded = await _checkpoints.LoadCheckpointAsync(taskName);
+                if (loaded == null)
+                {
+                    MessageBox.Show("Задача не найдена в базе данных.");
+                    await RefreshSavedTasksListAsync();
+                    return;
+                }
+
+                _coords = loaded.Coords;
+                _currentPop = loaded.Population;
+                _currentFit = loaded.Fitness;
+                _currentGen = loaded.Meta.CurrentGeneration;
+                _currentMasterSeed = loaded.Meta.MasterSeed;
+                _maxGenerations = loaded.Meta.MaxGenerations;
+
+                _history.Clear();
+                _history.AddRange(loaded.History);
+
+                // Восстанавливаем поля параметров в UI
+                TbCities.Text = _coords.GetLength(0).ToString();
+                TbPop.Text = _currentPop.Length.ToString();
+                TbGens.Text = loaded.Meta.MaxGenerations.ToString();
+                TbMut.Text = loaded.Meta.MutationProb.ToString(CultureInfo.InvariantCulture);
+                TbSeed.Text = loaded.Meta.MasterSeed.ToString();
+                TbTaskName.Text = loaded.Meta.Name;
+
+                // Находим лучший маршрут в загруженной популяции и отрисовываем
+                int bi = 0;
+                for (int i = 1; i < _currentFit.Length; i++)
+                    if (_currentFit[i] < _currentFit[bi]) bi = i;
+
+                _lastOrder = (int[])_currentPop[bi].Clone();
+                double bestLen = _currentFit[bi];
+
+                TbBest.Text = $"Лучшая длина: {bestLen:F2}";
+                TbOrder.Text = "Маршрут: " + string.Join(" → ", _lastOrder);
+                DrawRoute(_lastOrder);
+                DrawChart();
+
+                WriteLog($"[DB LOAD] Загружена задача '{taskName}' (Поколение {_currentGen}/{_maxGenerations}, Лучшая={bestLen:F2}).");
+                TbStatus.Text = $"Загружено «{taskName}»: поколение {_currentGen}/{_maxGenerations}. Нажмите «Продолжить».";
+            }
+            catch (Exception ex)
+            {
+                WriteLog($"[DB LOAD ERROR] {ex.Message}");
+                MessageBox.Show($"Ошибка загрузки из БД: {ex.Message}", "Ошибка БД", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            finally
+            {
+                SetUiBusy(false);
+            }
+        }
+
+        private async void BtnDeleteDb_Click(object sender, RoutedEventArgs e)
+        {
+            if (CbSavedTasks.SelectedItem is not string taskName)
+                return;
+
+            var confirm = MessageBox.Show(
+                $"Удалить сохранённую задачу «{taskName}» из базы данных?",
+                "Подтверждение",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question);
+
+            if (confirm != MessageBoxResult.Yes)
+                return;
+
+            try
+            {
+                await _checkpoints.DeleteCheckpointAsync(taskName);
+                await RefreshSavedTasksListAsync();
+                WriteLog($"[DB DELETE] Удалена задача '{taskName}'.");
+                TbStatus.Text = $"Задача «{taskName}» удалена из БД.";
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"Ошибка удаления: {ex.Message}", "Ошибка БД", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
 
@@ -430,8 +690,8 @@ namespace commivoy_app
             double[,] d = gen.GenerateMatrix(_coords, n);
 
             TbBenchResult.Text = "Идёт замер...";
-            BtnStart.IsEnabled = false;
-            BtnBench.IsEnabled = false;
+            SetUiBusy(true);
+            BtnStop.IsEnabled = false;
 
             var result = await Task.Run(() =>
             {
@@ -474,8 +734,7 @@ namespace commivoy_app
                 $"Совпадение: {(Math.Abs(result.Item3 - result.Item4) < 1e-6 ? "100% ДА" : "НЕТ")}";
 
             TbStatus.Text = "Локальный замер завершён";
-            BtnStart.IsEnabled = true;
-            BtnBench.IsEnabled = true;
+            SetUiBusy(false);
         }
 
         private bool TryReadParams(out int n, out int pop, out int gens, out int threads, out double pm, out int? seed)
